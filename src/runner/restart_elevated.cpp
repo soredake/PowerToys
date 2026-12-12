@@ -33,18 +33,18 @@ bool is_restart_scheduled()
     return state != None;
 }
 
-void cancel_scheduled_restart()
-{
-    state = None;
-}
-
 bool restart_if_scheduled()
 {
+    // A scheduled restart runs once. Clearing the state here means a failed attempt is not
+    // retried when this process exits, and a restart scheduled later still runs.
+    const State pending = state;
+    state = None;
+
     // Make sure we have enough room, even for the long (\\?\) paths
     constexpr DWORD exe_path_size = 0xFFFF;
     auto exe_path = std::make_unique<wchar_t[]>(exe_path_size);
     GetModuleFileNameW(nullptr, exe_path.get(), exe_path_size);
-    switch (state)
+    switch (pending)
     {
     case RestartAsElevated:
         return run_elevated(exe_path.get(), L"--restartedElevated");
