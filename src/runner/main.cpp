@@ -188,6 +188,31 @@ inline wil::unique_mutex_nothrow create_msi_mutex()
     return createAppMutex(POWERTOYS_MSI_MUTEX_NAME);
 }
 
+// The instance that launches a restart keeps the mutex until the new process has started, so the
+// new process has to wait for the hand-off. Giving up at once would let the restart fail and leave
+// no instance running.
+constexpr ULONGLONG RESTART_MUTEX_WAIT_MS = 15000;
+
+wil::unique_mutex_nothrow wait_for_msi_mutex_after_restart()
+{
+    const ULONGLONG start_time = GetTickCount64();
+    for (;;)
+    {
+        auto mutex = create_msi_mutex();
+        if (mutex)
+        {
+            return mutex;
+        }
+
+        if (GetTickCount64() - start_time >= RESTART_MUTEX_WAIT_MS)
+        {
+            return {};
+        }
+
+        Sleep(100);
+    }
+}
+
 wil::unique_hfile create_settings_cli_lock()
 {
     const std::wstring lock_path = PTSettingsHelper::get_powertoys_general_save_file_location() + L".cli-lock";
@@ -579,10 +604,30 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR l
         iss >> settings_window;
     }
 
+    // Which restart started this process, if any. A restarted instance takes over from the
+    // instance that launched it, so it waits for the hand-off below. --restartedElevated
+    // also contains --restarted, so check it first.
+    const RestartOrigin restart_origin = cmdLine.find("--restartedElevated") != std::string::npos ? RestartOrigin::Elevated
+                                         : cmdLine.find("--restarted") != std::string::npos   ? RestartOrigin::NonElevated
+                                                                                              : RestartOrigin::None;
+    const bool restarted_instance = restart_origin != RestartOrigin::None;
+
     // Check if another instance is already running.
     wil::unique_mutex_nothrow msi_mutex = create_msi_mutex();
+    if (!msi_mutex && restarted_instance)
+    {
+        // The instance that launched us still holds the mutex while it starts us and exits.
+        Logger::info("Waiting for the previous instance to release the instance mutex");
+        msi_mutex = wait_for_msi_mutex_after_restart();
+    }
+
     if (!msi_mutex)
     {
+        if (restarted_instance)
+        {
+            Logger::warn("Restarted instance did not get the instance mutex in time. Another instance is running.");
+        }
+
         open_menu_from_another_instance(settings_window);
         return 0;
     }
@@ -613,8 +658,6 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR l
     }
 
     int result = 0;
-    // Set when the elevation branch below already restarted this process.
-    bool restarted_inline = false;
     try
     {
         // Serialize Runner lifetime and CLI module-state writes so shutdown cannot overwrite a CLI update.
@@ -656,11 +699,6 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR l
         // Old shortcuts may still pass --dont-elevate. This build ignores it on purpose:
         // the saved run_elevated setting is what decides the elevation.
         const bool run_elevated_setting = general_settings.GetNamedBoolean(L"run_elevated", false);
-        // Which restart started this process, if any. --restartedElevated also contains
-        // --restarted, so check it first.
-        const RestartOrigin restart_origin = cmdLine.find("--restartedElevated") != std::string::npos ? RestartOrigin::Elevated
-                                             : cmdLine.find("--restarted") != std::string::npos   ? RestartOrigin::NonElevated
-                                                                                                  : RestartOrigin::None;
 
         // Update scoobe behavior based on setting and gpo
         bool scoobeSettingDisabled = general_settings.GetNamedBoolean(L"show_whats_new_after_updates", true) == false;
@@ -685,7 +723,8 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR l
 
         // Restart from here rather than only at the end of WinMain, so a failed restart can keep
         // this process running in its current token instead of leaving the user without PowerToys.
-        // The instance mutex is released first because the new process has to take it.
+        // The new process is started while this one still holds the mutex. It waits for the
+        // hand-off, so no other start can take the mutex in between.
         const auto restart_now = [&](bool as_elevated) {
             if (as_elevated)
             {
@@ -695,18 +734,13 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR l
             {
                 schedule_restart_as_non_elevated(open_settings);
             }
-            msi_mutex.reset(nullptr);
-            if (restart_if_scheduled())
-            {
-                restarted_inline = true;
-                return true;
-            }
 
-            // The launch failed. Take the mutex back and drop this attempt: the process keeps
-            // running, and a restart scheduled later is still carried out on exit.
-            msi_mutex = create_msi_mutex();
-            cancel_scheduled_restart();
-            return false;
+            if (!restart_if_scheduled())
+            {
+                return false;
+            }
+            msi_mutex.reset(nullptr);
+            return true;
         };
 
         const auto action = elevation_action(run_elevated_setting, elevated, restart_origin);
@@ -757,19 +791,21 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR l
     trace.Flush();
     trace.UpdateState(false);
 
-    // We need to release the mutexes to be able to restart the application
-    if (msi_mutex)
-    {
-        msi_mutex.reset(nullptr);
-    }
-
-    if (!restarted_inline && is_restart_scheduled())
+    // Carry out a scheduled restart before the mutex is released: the new process waits for the
+    // hand-off, so another instance cannot start in the window where nothing runs yet.
+    if (is_restart_scheduled())
     {
         if (!restart_if_scheduled())
         {
             // If it's not possible to restart non-elevated due to some condition in the user's configuration, user should start PowerToys manually.
             Logger::warn("Scheduled restart failed. Couldn't restart non-elevated. PowerToys exits here because retrying it would just mean failing in a loop.");
         }
+    }
+
+    // We need to release the mutexes to be able to restart the application
+    if (msi_mutex)
+    {
+        msi_mutex.reset(nullptr);
     }
     stop_tray_icon();
 
